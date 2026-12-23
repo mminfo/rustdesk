@@ -1,0 +1,151 @@
+# Compila o app compacto do cliente (modo "Suporte SC", ver src/sc.rs) para
+# Windows x64 e gera UM executável autoextraível.
+#
+# Antes de rodar, cadastre em Settings > Secrets and variables > Actions >
+# aba "Variables" do seu fork:
+#   SC_BROKER_URL         ex.: https://suporte.suaempresa.com.br:8443
+#   SC_CLIENT_KEY         o client_key do broker.json
+#   SC_RENDEZVOUS_SERVER  ex.: suporte.suaempresa.com.br
+#   SC_RS_PUB_KEY         conteúdo do id_ed25519.pub do hbbs
+#   SC_RELAY_SERVER       (opcional)
+#   SC_APP_NAME           (opcional, padrão SuporteSC; sem espaços)
+#
+# Depois: aba Actions > "Suporte SC - Windows" > Run workflow.
+# O .exe fica em "Artifacts" no fim da execução.
+name: Suporte SC - Windows
+
+on:
+  workflow_dispatch:
+
+env:
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  SC_BROKER_URL: ${{ vars.SC_BROKER_URL }}
+  SC_CLIENT_KEY: ${{ vars.SC_CLIENT_KEY }}
+  SC_RENDEZVOUS_SERVER: ${{ vars.SC_RENDEZVOUS_SERVER }}
+  SC_RS_PUB_KEY: ${{ vars.SC_RS_PUB_KEY }}
+  SC_RELAY_SERVER: ${{ vars.SC_RELAY_SERVER }}
+  SC_APP_NAME: ${{ vars.SC_APP_NAME || 'SuporteSC' }}
+
+jobs:
+  check-vars:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Conferir variáveis
+        run: |
+          missing=""
+          for v in SC_BROKER_URL SC_CLIENT_KEY SC_RENDEZVOUS_SERVER SC_RS_PUB_KEY; do
+            [ -z "${!v}" ] && missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Variáveis não cadastradas no repositório:$missing"
+            exit 1
+          fi
+          case "$SC_APP_NAME" in *" "*) echo "::error::SC_APP_NAME não pode ter espaços"; exit 1;; esac
+
+  generate-bridge:
+    needs: [check-vars]
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: false
+
+  build:
+    needs: [generate-bridge]
+    runs-on: windows-2022
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Replace engine with rustdesk custom flutter engine
+        run: |
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+
+      - name: Find Runner.res
+        continue-on-error: true
+        shell: bash
+        run: |
+          runner_res=$(find . -name "Runner.res" | head -1)
+          [ -n "$runner_res" ] && cp "$runner_res" ./libs/portable/Runner.res || true
+
+      - name: Pack single executable
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          mkdir -p ./out
+          mv ./target/release/rustdesk-portable-packer.exe "./out/${SC_APP_NAME}.exe"
+          sha256sum ./out/*.exe
+
+      - name: Upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.SC_APP_NAME }}-windows-x64
+          path: ./out
+          if-no-files-found: error
