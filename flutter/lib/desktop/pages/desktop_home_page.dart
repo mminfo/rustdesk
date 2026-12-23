@@ -722,6 +722,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   void initState() {
     super.initState();
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
+      if (isScMode()) _growWindowToFit();
       await gFFI.serverModel.fetchID();
       final error = await bind.mainGetError();
       if (systemError != error) {
@@ -876,6 +877,16 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       });
     }
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  /// O ajuste feito enquanto a janela ainda abre se perde, e
+  /// [_updateWindowSize] não o repete: sem isto os técnicos ficam escondidos.
+  Future<void> _growWindowToFit() async {
+    if (!isInHomePage() || await windowManager.isMinimized()) return;
+    final needed = getIncomingOnlyHomeSize();
+    if ((await windowManager.getSize()).height < needed.height - 1) {
+      await windowManager.setSize(needed);
+    }
   }
 
   _updateWindowSize() {
