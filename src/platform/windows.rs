@@ -2207,6 +2207,10 @@ pub fn prepare_custom_client_update() -> ResultType<bool> {
 }
 
 pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
+    // Renomear o executável não pode trocar o servidor nem a chave embutidos.
+    if crate::sc::is_enabled() {
+        bail!("Server from the executable name is ignored in SC mode");
+    }
     let mut exe = std::env::current_exe()?.to_str().unwrap_or("").to_owned();
     // if defined portable appname entry, replace original executable name with it.
     if let Ok(portable_exe) = std::env::var(PORTABLE_APPNAME_RUNTIME_ENV_KEY) {

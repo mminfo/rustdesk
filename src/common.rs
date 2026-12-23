@@ -1277,7 +1277,9 @@ pub fn get_custom_rendezvous_server(custom: String) -> String {
 
 #[inline]
 pub fn get_api_server(api: String, custom: String) -> String {
-    if Config::no_register_device() {
+    // O modo SC não usa a API do RustDesk: sem ela, ninguém na rede consegue
+    // mandar políticas falsas pelo http://servidor:21114 padrão.
+    if Config::no_register_device() || crate::sc::is_enabled() {
         return "".to_owned();
     }
     let mut res = get_api_server_(api, custom);

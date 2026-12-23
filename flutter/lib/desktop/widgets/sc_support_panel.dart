@@ -48,6 +48,9 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
   // Muda a cada chamada ou cancelamento: respostas de chamadas antigas são
   // descartadas.
   int _callSeq = 0;
+  // Senha enviada na última chamada: não pode ser usada de novo.
+  String _sentPassword = '';
+  bool _sentPasswordRetired = true;
   Timer? _refresh;
   Timer? _poll;
 
@@ -72,7 +75,10 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
     _poll?.cancel();
     // Fechou o app com chamado pendente: cancela no broker.
     final rid = _requestId;
-    if (_phase == _Phase.waiting && rid != null) _cancelOnBroker(rid);
+    if (_phase == _Phase.waiting) {
+      _retirePassword();
+      if (rid != null) _cancelOnBroker(rid);
+    }
     _msg.dispose();
     super.dispose();
   }
@@ -128,23 +134,45 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
     }
   }
 
+  /// Troca a senha já enviada: o técnico pode tê-la recebido no mesmo instante
+  /// em que o chamado terminou sem atendimento.
+  Future<void> _retirePassword() async {
+    if (_sentPasswordRetired) return;
+    _sentPasswordRetired = true;
+    await bind.mainUpdateTemporaryPassword();
+  }
+
+  /// Senha ainda não enviada a ninguém, ou vazio se ela não ficar pronta.
+  Future<String> _freshPassword() async {
+    // A troca leva cerca de um segundo para aparecer aqui.
+    for (var i = 0; i < 25; i++) {
+      final pw = await bind.mainGetTemporaryPassword();
+      if (pw.isNotEmpty && pw != '-' && pw != _sentPassword) return pw;
+      if (pw == _sentPassword) await _retirePassword();
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    return '';
+  }
+
   Future<void> _call(ScTech tech) async {
     final call = ++_callSeq;
     bool isStale() => !mounted || call != _callSeq;
+    _set(() {
+      _phase = _Phase.waiting;
+      _info = 'Chamando ${tech.name}...';
+    });
     final id = (await bind.mainGetMyId()).replaceAll(' ', '');
-    final pw = await bind.mainGetTemporaryPassword();
+    final pw = await _freshPassword();
     if (isStale()) return;
-    if (id.isEmpty || pw.isEmpty || pw == '-') {
+    if (id.isEmpty || pw.isEmpty) {
       _set(() {
         _phase = _Phase.failed;
         _info = 'Ainda conectando ao servidor. Aguarde alguns segundos e tente de novo.';
       });
       return;
     }
-    _set(() {
-      _phase = _Phase.waiting;
-      _info = 'Chamando ${tech.name}...';
-    });
+    _sentPassword = pw;
+    _sentPasswordRetired = false;
     try {
       final resp = await http.post(Uri.parse('$_base/api/requests'),
           headers: _headers,
@@ -161,6 +189,7 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
           }));
       if (resp.statusCode != 201) {
         if (isStale()) return;
+        _retirePassword();
         _set(() {
           _phase = _Phase.failed;
           _info = _errorOf(resp);
@@ -179,6 +208,7 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
       _poll = Timer.periodic(const Duration(seconds: 2), (_) => _checkStatus());
     } catch (e) {
       if (isStale()) return;
+      _retirePassword();
       _set(() {
         _phase = _Phase.failed;
         _info = 'Sem contato com o servidor de suporte';
@@ -196,6 +226,7 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
       if (resp.statusCode == 404) {
         // O broker reiniciou e não conhece mais o chamado.
         _poll?.cancel();
+        _retirePassword();
         _set(() {
           _phase = _Phase.failed;
           _info = 'O chamado foi perdido. Tente de novo.';
@@ -217,6 +248,7 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
           break;
         case 'declined':
           _poll?.cancel();
+          _retirePassword();
           _set(() {
             _phase = _Phase.failed;
             _info = 'O técnico não pode atender agora. Tente outro técnico.';
@@ -224,6 +256,7 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
           break;
         default:
           _poll?.cancel();
+          _retirePassword();
           _set(() {
             _phase = _Phase.failed;
             _info = 'O chamado não foi atendido a tempo. Tente de novo.';
@@ -235,6 +268,7 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
   Future<void> _cancel() async {
     _poll?.cancel();
     _callSeq++;
+    _retirePassword();
     final rid = _requestId;
     _requestId = null;
     _set(() => _phase = _Phase.list);
