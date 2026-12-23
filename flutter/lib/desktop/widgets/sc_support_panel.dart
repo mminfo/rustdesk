@@ -26,6 +26,10 @@ class ScTech {
       ScTech(j['id'] ?? '', j['name'] ?? '', j['online'] == true);
 }
 
+/// Prazo para o técnico conectar depois de aceitar; passado ele, a senha que
+/// recebeu deixa de valer.
+const _connectDeadline = Duration(minutes: 2);
+
 enum _Phase { list, waiting, accepted, failed }
 
 class ScSupportPanel extends StatefulWidget {
@@ -53,6 +57,7 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
   bool _sentPasswordRetired = true;
   Timer? _refresh;
   Timer? _poll;
+  Timer? _deadline;
 
   String get _base => scBrokerUrl();
   Map<String, String> get _headers => {
@@ -73,12 +78,11 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
   void dispose() {
     _refresh?.cancel();
     _poll?.cancel();
+    _deadline?.cancel();
+    _retirePassword();
     // Fechou o app com chamado pendente: cancela no broker.
     final rid = _requestId;
-    if (_phase == _Phase.waiting) {
-      _retirePassword();
-      if (rid != null) _cancelOnBroker(rid);
-    }
+    if (_phase == _Phase.waiting && rid != null) _cancelOnBroker(rid);
     _msg.dispose();
     super.dispose();
   }
@@ -156,6 +160,7 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
 
   Future<void> _call(ScTech tech) async {
     final call = ++_callSeq;
+    _deadline?.cancel();
     bool isStale() => !mounted || call != _callSeq;
     _set(() {
       _phase = _Phase.waiting;
@@ -241,6 +246,8 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
           return;
         case 'accepted':
           _poll?.cancel();
+          // Não afeta uma sessão já aberta.
+          _deadline = Timer(_connectDeadline, _retirePassword);
           _set(() {
             _phase = _Phase.accepted;
             _info = '${tech.isEmpty ? "O técnico" : tech} está conectando...';
@@ -277,6 +284,8 @@ class _ScSupportPanelState extends State<ScSupportPanel> {
   }
 
   void _back() {
+    _deadline?.cancel();
+    _retirePassword();
     _requestId = null;
     _set(() => _phase = _Phase.list);
     _loadTechs();
